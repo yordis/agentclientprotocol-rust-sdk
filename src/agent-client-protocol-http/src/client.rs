@@ -20,8 +20,9 @@ use thiserror::Error;
 use tracing::{debug, error, trace, warn};
 
 use crate::protocol::{
-    HEADER_CONNECTION_ID, HEADER_SESSION_ID, is_initialize_request, is_response_only_shape,
-    method_for_message, method_requires_session_header, session_id_from_message,
+    HEADER_CONNECTION_ID, HEADER_PROTOCOL_VERSION, HEADER_SESSION_ID, is_initialize_request,
+    is_response_only_shape, method_for_message, method_requires_session_header,
+    session_id_from_message,
 };
 
 #[derive(Debug, Error)]
@@ -464,6 +465,7 @@ struct HttpConnection {
     endpoint: url::Url,
     http: reqwest::Client,
     connection_id: Arc<StdMutex<Option<String>>>,
+    protocol_version: Arc<StdMutex<Option<u16>>>,
 }
 
 impl HttpConnection {
@@ -472,6 +474,7 @@ impl HttpConnection {
             endpoint,
             http,
             connection_id: Arc::new(StdMutex::new(None)),
+            protocol_version: Arc::new(StdMutex::new(None)),
         }
     }
 
@@ -502,6 +505,26 @@ impl HttpConnection {
         }
     }
 
+    fn set_protocol_version(&self, version: u16) {
+        *self.protocol_version.lock().expect("mutex poisoned") = Some(version);
+    }
+
+    fn protocol_version(&self) -> Option<u16> {
+        *self.protocol_version.lock().expect("mutex poisoned")
+    }
+
+    /// Attaches `Acp-Protocol-Version` when the negotiated version is known.
+    /// Never sent before `initialize` completes, since the version is unknown then.
+    fn with_protocol_version_header(
+        &self,
+        request: reqwest::RequestBuilder,
+    ) -> reqwest::RequestBuilder {
+        match self.protocol_version() {
+            Some(version) => request.header(HEADER_PROTOCOL_VERSION, version.to_string()),
+            None => request,
+        }
+    }
+
     async fn close(&self) {
         let Some(connection_id) = self.connection_id() else {
             return;
@@ -510,6 +533,7 @@ impl HttpConnection {
             self.http.clone(),
             self.endpoint.clone(),
             connection_id.clone(),
+            self.protocol_version(),
         )
         .await;
         self.clear_connection_id(&connection_id);
@@ -521,9 +545,15 @@ impl HttpConnection {
         };
         let http = self.http.clone();
         let endpoint = self.endpoint.clone();
+        let protocol_version = self.protocol_version();
         match tokio::runtime::Handle::try_current() {
             Ok(handle) => {
-                drop(handle.spawn(Self::send_close(http, endpoint, connection_id)));
+                drop(handle.spawn(Self::send_close(
+                    http,
+                    endpoint,
+                    connection_id,
+                    protocol_version,
+                )));
             }
             Err(e) => {
                 debug!("failed to spawn HTTP DELETE: {e}");
@@ -531,13 +561,19 @@ impl HttpConnection {
         }
     }
 
-    async fn send_close(http: reqwest::Client, endpoint: url::Url, connection_id: String) {
-        if let Err(e) = http
+    async fn send_close(
+        http: reqwest::Client,
+        endpoint: url::Url,
+        connection_id: String,
+        protocol_version: Option<u16>,
+    ) {
+        let mut request = http
             .delete(endpoint)
-            .header(HEADER_CONNECTION_ID, connection_id)
-            .send()
-            .await
-        {
+            .header(HEADER_CONNECTION_ID, connection_id);
+        if let Some(version) = protocol_version {
+            request = request.header(HEADER_PROTOCOL_VERSION, version.to_string());
+        }
+        if let Err(e) = request.send().await {
             debug!("DELETE failed (ignored): {e}");
         }
     }
@@ -866,6 +902,9 @@ impl ClientState {
 
         connection_id
             .ok_or_else(|| format!("server did not return {HEADER_CONNECTION_ID} header"))?;
+        if let Some(version) = negotiated_protocol_version(&message) {
+            self.connection.set_protocol_version(version);
+        }
         self.deliver(message);
         Ok(InitializeOutcome::Connected)
     }
@@ -876,12 +915,13 @@ impl ClientState {
             .connection
             .connection_id()
             .ok_or_else(|| "POST attempted before initialize".to_string())?;
-        let mut request = self
-            .connection
-            .post()
-            .header("Accept", "application/json")
-            .header(HEADER_CONNECTION_ID, connection_id)
-            .json(&msg);
+        let mut request = self.connection.with_protocol_version_header(
+            self.connection
+                .post()
+                .header("Accept", "application/json")
+                .header(HEADER_CONNECTION_ID, connection_id)
+                .json(&msg),
+        );
         if let Some(session_id) = session_id {
             request = request.header(HEADER_SESSION_ID, session_id);
         }
@@ -918,10 +958,13 @@ impl ClientState {
         let body = frame.to_json().map_err(|error| error.to_string())?;
         let request = self
             .connection
-            .post()
-            .header("Content-Type", "application/json")
-            .header("Accept", "application/json")
-            .header(HEADER_CONNECTION_ID, connection_id)
+            .with_protocol_version_header(
+                self.connection
+                    .post()
+                    .header("Content-Type", "application/json")
+                    .header("Accept", "application/json")
+                    .header(HEADER_CONNECTION_ID, connection_id),
+            )
             .body(body);
         let response = async move {
             let response = request.send().await.map_err(|error| error.to_string())?;
@@ -1093,6 +1136,16 @@ fn is_session_opening_method(method: &str) -> bool {
     matches!(method, "session/new" | "session/fork")
 }
 
+/// Reads `result.protocolVersion` off an initialize response. Returns `None`
+/// for a rejected initialize, an absent or non-numeric field, or a value that
+/// does not fit in a `u16`.
+fn negotiated_protocol_version(message: &RawJsonRpcMessage) -> Option<u16> {
+    let RawJsonRpcMessage::Response(RpcResponse::Result { result, .. }) = message else {
+        return None;
+    };
+    u16::try_from(result.get("protocolVersion")?.as_u64()?).ok()
+}
+
 async fn read_sse(
     connection: HttpConnection,
     session_id: Option<String>,
@@ -1102,10 +1155,12 @@ async fn read_sse(
     let connection_id = connection
         .connection_id()
         .ok_or_else(|| "SSE attempted before initialize".to_string())?;
-    let mut request = connection
-        .get()
-        .header("Accept", "text/event-stream")
-        .header(HEADER_CONNECTION_ID, connection_id);
+    let mut request = connection.with_protocol_version_header(
+        connection
+            .get()
+            .header("Accept", "text/event-stream")
+            .header(HEADER_CONNECTION_ID, connection_id),
+    );
     if let Some(session_id) = &session_id {
         request = request.header(HEADER_SESSION_ID, session_id);
     }
@@ -1749,6 +1804,243 @@ mod tests {
             RawJsonRpcMessage::Notification(notification)
                 if notification.method.as_ref() == "$/cancel_request"
         ));
+
+        drop(caller);
+        timeout(Duration::from_secs(1), transport)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn post_sends_negotiated_protocol_version_header() {
+        let (capture_tx, mut capture_rx) = tokio::sync::mpsc::unbounded_channel();
+        let post_count = Arc::new(AtomicUsize::new(0));
+        let app = Router::new().route(
+            "/acp",
+            post({
+                let capture_tx = capture_tx.clone();
+                let post_count = post_count.clone();
+                move |headers: HeaderMap, Json(_message): Json<RawJsonRpcMessage>| {
+                    let capture_tx = capture_tx.clone();
+                    let post_count = post_count.clone();
+                    async move {
+                        if post_count.fetch_add(1, Ordering::SeqCst) == 0 {
+                            return initialize_response_with_protocol_version(3).into_response();
+                        }
+
+                        capture_tx
+                            .send(headers.get(HEADER_PROTOCOL_VERSION).cloned())
+                            .unwrap();
+                        StatusCode::ACCEPTED.into_response()
+                    }
+                }
+            })
+            .get(pending_sse)
+            .delete(|| async { StatusCode::ACCEPTED }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let client = HttpClient::new(format!("http://{addr}")).unwrap();
+        let (mut caller, transport) = Channel::duplex();
+        let transport = tokio::spawn(run(client, transport));
+
+        caller
+            .tx
+            .unbounded_send(single_frame(
+                RawJsonRpcMessage::request(
+                    "initialize".to_string(),
+                    json!({}),
+                    RequestId::Number(1),
+                )
+                .unwrap(),
+            ))
+            .unwrap();
+        let init_response = timeout(Duration::from_secs(1), caller.rx.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(matches!(init_response, RawJsonRpcMessage::Response(_)));
+
+        caller
+            .tx
+            .unbounded_send(single_frame(
+                RawJsonRpcMessage::notification("custom/after-initialize".to_string(), json!({}))
+                    .unwrap(),
+            ))
+            .unwrap();
+
+        let header = timeout(Duration::from_secs(1), capture_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(header.unwrap().to_str().unwrap(), "3");
+
+        drop(caller);
+        timeout(Duration::from_secs(1), transport)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn sse_get_and_delete_send_negotiated_protocol_version_header() {
+        let (get_headers_tx, mut get_headers_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (delete_headers_tx, mut delete_headers_rx) = tokio::sync::mpsc::unbounded_channel();
+        let app = Router::new().route(
+            "/acp",
+            post(|| async { initialize_response_with_protocol_version(5) })
+                .get({
+                    let get_headers_tx = get_headers_tx.clone();
+                    move |headers: HeaderMap| {
+                        let get_headers_tx = get_headers_tx.clone();
+                        async move {
+                            get_headers_tx
+                                .send(headers.get(HEADER_PROTOCOL_VERSION).cloned())
+                                .unwrap();
+                            pending_sse().await
+                        }
+                    }
+                })
+                .delete({
+                    let delete_headers_tx = delete_headers_tx.clone();
+                    move |headers: HeaderMap| {
+                        let delete_headers_tx = delete_headers_tx.clone();
+                        async move {
+                            delete_headers_tx
+                                .send(headers.get(HEADER_PROTOCOL_VERSION).cloned())
+                                .unwrap();
+                            StatusCode::ACCEPTED
+                        }
+                    }
+                }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let client = HttpClient::new(format!("http://{addr}")).unwrap();
+        let (mut caller, transport) = Channel::duplex();
+        let transport = tokio::spawn(run(client, transport));
+
+        caller
+            .tx
+            .unbounded_send(single_frame(
+                RawJsonRpcMessage::request(
+                    "initialize".to_string(),
+                    json!({}),
+                    RequestId::Number(1),
+                )
+                .unwrap(),
+            ))
+            .unwrap();
+        let init_response = timeout(Duration::from_secs(1), caller.rx.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(matches!(init_response, RawJsonRpcMessage::Response(_)));
+
+        let get_header = timeout(Duration::from_secs(1), get_headers_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(get_header.unwrap().to_str().unwrap(), "5");
+
+        drop(caller);
+        timeout(Duration::from_secs(1), transport)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+
+        let delete_header = timeout(Duration::from_secs(1), delete_headers_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(delete_header.unwrap().to_str().unwrap(), "5");
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn missing_protocol_version_in_initialize_response_leaves_header_absent() {
+        let (capture_tx, mut capture_rx) = tokio::sync::mpsc::unbounded_channel();
+        let post_count = Arc::new(AtomicUsize::new(0));
+        let app = Router::new().route(
+            "/acp",
+            post({
+                let capture_tx = capture_tx.clone();
+                let post_count = post_count.clone();
+                move |headers: HeaderMap, Json(_message): Json<RawJsonRpcMessage>| {
+                    let capture_tx = capture_tx.clone();
+                    let post_count = post_count.clone();
+                    async move {
+                        if post_count.fetch_add(1, Ordering::SeqCst) == 0 {
+                            return initialize_response().await.into_response();
+                        }
+
+                        capture_tx
+                            .send(headers.get(HEADER_PROTOCOL_VERSION).cloned())
+                            .unwrap();
+                        StatusCode::ACCEPTED.into_response()
+                    }
+                }
+            })
+            .get(pending_sse)
+            .delete(|| async { StatusCode::ACCEPTED }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let client = HttpClient::new(format!("http://{addr}")).unwrap();
+        let (mut caller, transport) = Channel::duplex();
+        let transport = tokio::spawn(run(client, transport));
+
+        caller
+            .tx
+            .unbounded_send(single_frame(
+                RawJsonRpcMessage::request(
+                    "initialize".to_string(),
+                    json!({}),
+                    RequestId::Number(1),
+                )
+                .unwrap(),
+            ))
+            .unwrap();
+        let init_response = timeout(Duration::from_secs(1), caller.rx.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(matches!(init_response, RawJsonRpcMessage::Response(_)));
+
+        caller
+            .tx
+            .unbounded_send(single_frame(
+                RawJsonRpcMessage::notification("custom/after-initialize".to_string(), json!({}))
+                    .unwrap(),
+            ))
+            .unwrap();
+
+        let header = timeout(Duration::from_secs(1), capture_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(header.is_none());
 
         drop(caller);
         timeout(Duration::from_secs(1), transport)
@@ -3627,6 +3919,19 @@ mod tests {
             Json(RawJsonRpcMessage::response(
                 RequestId::Number(1),
                 Ok(json!({})),
+            )),
+        )
+    }
+
+    fn initialize_response_with_protocol_version(version: u16) -> impl IntoResponse {
+        let mut headers = HeaderMap::new();
+        headers.insert(HEADER_CONNECTION_ID, HeaderValue::from_static("conn-1"));
+        (
+            StatusCode::OK,
+            headers,
+            Json(RawJsonRpcMessage::response(
+                RequestId::Number(1),
+                Ok(json!({ "protocolVersion": version })),
             )),
         )
     }

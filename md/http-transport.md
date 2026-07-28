@@ -73,7 +73,8 @@ the connection negotiated. The server rejects a value that does not parse as a
 rejects a well-formed value that disagrees with the version negotiated at
 `initialize` with `400 Acp-Protocol-Version header does not match initialized
 protocol version`. Omitting the header is allowed, since this is a
-SHOULD-level check rather than a hard requirement.
+SHOULD-level check rather than a hard requirement. The bundled `HttpClient`
+sends this header automatically once `initialize` reports a `protocolVersion`.
 
 ## Features
 
