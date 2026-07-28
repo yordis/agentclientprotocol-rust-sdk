@@ -163,6 +163,7 @@ fn default_cors(allow_origin: AllowOrigin) -> CorsLayer {
             header::ACCEPT,
             HeaderName::from_static("acp-connection-id"),
             HeaderName::from_static("acp-session-id"),
+            HeaderName::from_static("acp-protocol-version"),
             header::SEC_WEBSOCKET_VERSION,
             header::SEC_WEBSOCKET_KEY,
             header::CONNECTION,

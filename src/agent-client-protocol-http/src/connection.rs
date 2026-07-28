@@ -1,6 +1,6 @@
 use std::{
     collections::{HashMap, VecDeque},
-    sync::{Arc, Mutex as StdMutex, Weak},
+    sync::{Arc, Mutex as StdMutex, OnceLock, Weak},
 };
 
 use agent_client_protocol::{
@@ -110,6 +110,7 @@ pub(crate) struct Connection {
     router_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
     closed_tx: watch::Sender<bool>,
     outbound_transport: OutboundTransport,
+    protocol_version: OnceLock<u16>,
 }
 
 impl Connection {
@@ -117,6 +118,17 @@ impl Connection {
         self.inbound_tx
             .send(frame)
             .map_err(|_| "agent channel closed")
+    }
+
+    /// Records the protocol version negotiated by this connection's `initialize`
+    /// call. A connection is only ever initialized once, so a second call is
+    /// silently ignored.
+    pub(crate) fn set_protocol_version(&self, version: u16) {
+        let _ = self.protocol_version.set(version);
+    }
+
+    pub(crate) fn protocol_version(&self) -> Option<u16> {
+        self.protocol_version.get().copied()
     }
 
     pub(crate) async fn record_pending_route(&self, id: RequestId, route: ResponseRoute) {
@@ -521,6 +533,7 @@ impl ConnectionRegistry {
             router_handle: Mutex::new(None),
             closed_tx,
             outbound_transport,
+            protocol_version: OnceLock::new(),
         });
 
         self.connections

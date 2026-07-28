@@ -15,9 +15,10 @@ use tracing::{error, info, trace};
 use crate::{
     connection::{Connection, ConnectionRegistry, ResponseRoute},
     protocol::{
-        EVENT_STREAM_MIME_TYPE, HEADER_CONNECTION_ID, HEADER_SESSION_ID, JSON_MIME_TYPE,
-        apply_session_header_to_message, is_initialize_request, is_response_only_shape,
-        method_for_message, method_requires_session_header, session_id_from_message,
+        EVENT_STREAM_MIME_TYPE, HEADER_CONNECTION_ID, HEADER_PROTOCOL_VERSION, HEADER_SESSION_ID,
+        JSON_MIME_TYPE, apply_session_header_to_message, is_initialize_request,
+        is_response_only_shape, method_for_message, method_requires_session_header,
+        session_id_from_message,
     },
 };
 
@@ -42,6 +43,7 @@ pub(crate) async fn handle_post(
 
     let connection_id = header_value(request.headers(), HEADER_CONNECTION_ID);
     let session_id = header_value(request.headers(), HEADER_SESSION_ID);
+    let protocol_version_header = header_value(request.headers(), HEADER_PROTOCOL_VERSION);
     if content_length_exceeds_limit(request.headers()) {
         return post_body_too_large_response();
     }
@@ -72,6 +74,11 @@ pub(crate) async fn handle_post(
     if let Some((initialize_id, initialize_index)) =
         initial_initialize_request(&frame).map(|(id, index)| (id.clone(), index))
     {
+        if let Some(response) =
+            validate_protocol_version_header(protocol_version_header.as_deref(), None)
+        {
+            return response;
+        }
         if let TransportFrame::Batch(batch) = &mut frame {
             for (index, entry) in batch.entries_mut().enumerate() {
                 if Some(index) == initialize_index {
@@ -129,6 +136,9 @@ pub(crate) async fn handle_post(
         }
 
         connection.start_router().await;
+        if let Some(version) = negotiated_protocol_version(&init_response_frame, &initialize_id) {
+            connection.set_protocol_version(version);
+        }
         initialize_cleanup.disarm();
         info!(connection_id = %connection_id, "Initialize complete");
         return with_connection_header(json_response(init_response), &connection_id);
@@ -140,6 +150,11 @@ pub(crate) async fn handle_post(
     let Some(connection) = registry.get(&connection_id).await else {
         return StatusCode::NOT_FOUND.into_response();
     };
+    if let Some(response) =
+        validate_protocol_version_header(protocol_version_header.as_deref(), Some(&connection))
+    {
+        return response;
+    }
 
     let mut session_routes = Vec::new();
     let mut pending_routes = Vec::new();
@@ -232,6 +247,30 @@ fn initialize_response_failed(frame: &TransportFrame, initialize_id: &RequestId)
         TransportFrame::Single(message) => response_failed(message, initialize_id),
         TransportFrame::Batch(batch) => batch.entries().find_map(|entry| match entry {
             TransportBatchEntry::Message(message) => response_failed(message, initialize_id),
+            TransportBatchEntry::Malformed { .. } => None,
+        }),
+        TransportFrame::Malformed { .. } => None,
+    }
+}
+
+/// Reads `result.protocolVersion` off the initialize response matching
+/// `initialize_id`. Returns `None` for a rejected initialize, an absent or
+/// non-numeric field, or a value that does not fit in a `u16`.
+fn negotiated_protocol_version(frame: &TransportFrame, initialize_id: &RequestId) -> Option<u16> {
+    fn version_from_message(message: &RawJsonRpcMessage, initialize_id: &RequestId) -> Option<u16> {
+        let RawJsonRpcMessage::Response(RpcResponse::Result { id, result }) = message else {
+            return None;
+        };
+        if id != initialize_id {
+            return None;
+        }
+        u16::try_from(result.get("protocolVersion")?.as_u64()?).ok()
+    }
+
+    match frame {
+        TransportFrame::Single(message) => version_from_message(message, initialize_id),
+        TransportFrame::Batch(batch) => batch.entries().find_map(|entry| match entry {
+            TransportBatchEntry::Message(message) => version_from_message(message, initialize_id),
             TransportBatchEntry::Malformed { .. } => None,
         }),
         TransportFrame::Malformed { .. } => None,
@@ -347,6 +386,12 @@ pub(crate) async fn handle_get(
     let Some(connection) = registry.get(&connection_id).await else {
         return StatusCode::NOT_FOUND.into_response();
     };
+    if let Some(response) = validate_protocol_version_header(
+        header_value(request.headers(), HEADER_PROTOCOL_VERSION).as_deref(),
+        Some(&connection),
+    ) {
+        return response;
+    }
 
     let session_id = header_value(request.headers(), HEADER_SESSION_ID);
     let receiver = match session_id.as_deref() {
@@ -421,9 +466,16 @@ pub(crate) async fn handle_delete(
     let Some(connection_id) = header_value(request.headers(), HEADER_CONNECTION_ID) else {
         return (StatusCode::BAD_REQUEST, "Acp-Connection-Id header required").into_response();
     };
-    let Some(connection) = registry.remove(&connection_id).await else {
+    let Some(connection) = registry.get(&connection_id).await else {
         return StatusCode::NOT_FOUND.into_response();
     };
+    if let Some(response) = validate_protocol_version_header(
+        header_value(request.headers(), HEADER_PROTOCOL_VERSION).as_deref(),
+        Some(&connection),
+    ) {
+        return response;
+    }
+    registry.remove(&connection_id).await;
     connection.shutdown().await;
     info!(connection_id = %connection_id, "Connection terminated via DELETE");
     StatusCode::ACCEPTED.into_response()
@@ -434,6 +486,43 @@ fn header_value(headers: &HeaderMap, name: &str) -> Option<String> {
         .get(name)
         .and_then(|v| v.to_str().ok())
         .map(String::from)
+}
+
+/// Validates `Acp-Protocol-Version` against the version `connection` negotiated
+/// at `initialize`, if any. The header is optional (SHOULD-level), so an absent
+/// header is always allowed. A present header must parse as a `u16`; a
+/// well-formed header is only rejected when it disagrees with a version this
+/// connection already recorded. An unknown connection or one that has not yet
+/// recorded a version lets any well-formed header through.
+fn validate_protocol_version_header(
+    header: Option<&str>,
+    connection: Option<&Connection>,
+) -> Option<Response> {
+    let raw = header?;
+    let Ok(version) = raw.trim().parse::<u16>() else {
+        return Some(
+            (
+                StatusCode::BAD_REQUEST,
+                "invalid Acp-Protocol-Version header",
+            )
+                .into_response(),
+        );
+    };
+
+    let mismatched = connection
+        .and_then(Connection::protocol_version)
+        .is_some_and(|negotiated| negotiated != version);
+    if mismatched {
+        return Some(
+            (
+                StatusCode::BAD_REQUEST,
+                "Acp-Protocol-Version header does not match initialized protocol version",
+            )
+                .into_response(),
+        );
+    }
+
+    None
 }
 
 fn with_connection_header(mut response: Response, connection_id: &str) -> Response {
@@ -580,6 +669,97 @@ mod tests {
 
             (transport, future)
         }
+    }
+
+    struct InitializeAgentFactory {
+        protocol_version: u16,
+    }
+
+    impl AgentFactory for InitializeAgentFactory {
+        fn spawn_agent(
+            &self,
+        ) -> (
+            Channel,
+            BoxFuture<'static, agent_client_protocol::Result<()>>,
+        ) {
+            let (mut agent, transport) = Channel::duplex();
+            let protocol_version = self.protocol_version;
+            let future = Box::pin(async move {
+                match agent.rx.next().await {
+                    Some(TransportFrame::Single(RawJsonRpcMessage::Request(request))) => {
+                        agent
+                            .tx
+                            .unbounded_send(TransportFrame::Single(RawJsonRpcMessage::response(
+                                request.id,
+                                Ok(json!({ "protocolVersion": protocol_version })),
+                            )))
+                            .unwrap();
+                    }
+                    Some(TransportFrame::Batch(batch)) => {
+                        let responses = batch.entries().filter_map(|entry| {
+                            let TransportBatchEntry::Message(RawJsonRpcMessage::Request(request)) =
+                                entry
+                            else {
+                                return None;
+                            };
+                            let result = if request.method.as_ref() == "initialize" {
+                                json!({ "protocolVersion": protocol_version })
+                            } else {
+                                json!({ "ok": true })
+                            };
+                            Some(RawJsonRpcMessage::response(request.id.clone(), Ok(result)))
+                        });
+                        agent
+                            .tx
+                            .unbounded_send(TransportFrame::Batch(
+                                TransportBatch::from_messages(responses)
+                                    .expect("request batch has responses"),
+                            ))
+                            .unwrap();
+                    }
+                    Some(TransportFrame::Single(_) | TransportFrame::Malformed { .. }) | None => {}
+                }
+                std::future::pending::<agent_client_protocol::Result<()>>().await
+            });
+
+            (transport, future)
+        }
+    }
+
+    async fn initialize_connection(
+        protocol_version: u16,
+    ) -> (Arc<ConnectionRegistry>, String, Arc<Connection>) {
+        let registry = Arc::new(ConnectionRegistry::new(Arc::new(InitializeAgentFactory {
+            protocol_version,
+        })));
+        let body = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {}
+        })
+        .to_string();
+        let request = Request::builder()
+            .method("POST")
+            .uri("/acp")
+            .header(header::CONTENT_TYPE, JSON_MIME_TYPE)
+            .body(Body::from(body))
+            .unwrap();
+
+        let response = handle_post(State(registry.clone()), request).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let connection_id = response
+            .headers()
+            .get(HEADER_CONNECTION_ID)
+            .expect("successful initialize should return a connection ID")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let connection = registry
+            .get(&connection_id)
+            .await
+            .expect("initialized connection should be registered");
+        (registry, connection_id, connection)
     }
 
     struct PendingInitializeAgentFactory;
@@ -1596,6 +1776,235 @@ mod tests {
             .unwrap();
         assert_eq!(body.as_ref(), b"Acp-Session-Id header required");
         assert!(forwarded_rx.try_recv().is_err());
+        connection.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn initialize_records_negotiated_protocol_version() {
+        let (registry, connection_id, connection) = initialize_connection(1).await;
+
+        assert_eq!(connection.protocol_version(), Some(1));
+
+        registry.remove(&connection_id).await;
+        connection.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn batch_initialize_records_negotiated_protocol_version() {
+        let registry = Arc::new(ConnectionRegistry::new(Arc::new(InitializeAgentFactory {
+            protocol_version: 3,
+        })));
+        let body = json!([
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {}
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "custom/after-initialize",
+                "params": {}
+            }
+        ])
+        .to_string();
+        let request = Request::builder()
+            .method("POST")
+            .uri("/acp")
+            .header(header::CONTENT_TYPE, JSON_MIME_TYPE)
+            .body(Body::from(body))
+            .unwrap();
+
+        let response = handle_post(State(registry.clone()), request).await;
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let connection_id = response
+            .headers()
+            .get(HEADER_CONNECTION_ID)
+            .expect("successful initialize should return a connection ID")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let connection = registry
+            .get(&connection_id)
+            .await
+            .expect("initialized connection should remain registered");
+        assert_eq!(connection.protocol_version(), Some(3));
+
+        registry.remove(&connection_id).await;
+        connection.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn matching_protocol_version_header_is_allowed() {
+        let (registry, connection_id, connection) = initialize_connection(1).await;
+
+        let body = json!({
+            "jsonrpc": "2.0",
+            "method": "custom/after-initialize",
+            "params": {}
+        })
+        .to_string();
+        let request = Request::builder()
+            .method("POST")
+            .uri("/acp")
+            .header(header::CONTENT_TYPE, JSON_MIME_TYPE)
+            .header(HEADER_CONNECTION_ID, connection_id.as_str())
+            .header(HEADER_PROTOCOL_VERSION, "1")
+            .body(Body::from(body))
+            .unwrap();
+
+        let response = handle_post(State(registry.clone()), request).await;
+
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+
+        registry.remove(&connection_id).await;
+        connection.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn absent_protocol_version_header_is_allowed() {
+        let (registry, connection_id, connection) = initialize_connection(1).await;
+
+        let body = json!({
+            "jsonrpc": "2.0",
+            "method": "custom/after-initialize",
+            "params": {}
+        })
+        .to_string();
+        let request = Request::builder()
+            .method("POST")
+            .uri("/acp")
+            .header(header::CONTENT_TYPE, JSON_MIME_TYPE)
+            .header(HEADER_CONNECTION_ID, connection_id.as_str())
+            .body(Body::from(body))
+            .unwrap();
+
+        let response = handle_post(State(registry.clone()), request).await;
+
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+
+        registry.remove(&connection_id).await;
+        connection.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn mismatched_protocol_version_header_is_rejected() {
+        let (registry, connection_id, connection) = initialize_connection(1).await;
+
+        let body = json!({
+            "jsonrpc": "2.0",
+            "method": "custom/after-initialize",
+            "params": {}
+        })
+        .to_string();
+        let request = Request::builder()
+            .method("POST")
+            .uri("/acp")
+            .header(header::CONTENT_TYPE, JSON_MIME_TYPE)
+            .header(HEADER_CONNECTION_ID, connection_id.as_str())
+            .header(HEADER_PROTOCOL_VERSION, "2")
+            .body(Body::from(body))
+            .unwrap();
+
+        let response = handle_post(State(registry.clone()), request).await;
+
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap();
+        assert_eq!(
+            body.as_ref(),
+            b"Acp-Protocol-Version header does not match initialized protocol version"
+        );
+
+        registry.remove(&connection_id).await;
+        connection.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn malformed_protocol_version_header_is_rejected() {
+        let (registry, connection_id, connection) = initialize_connection(1).await;
+
+        for raw in ["not-a-number", "", "1.0", "-1", "99999999999"] {
+            let body = json!({
+                "jsonrpc": "2.0",
+                "method": "custom/after-initialize",
+                "params": {}
+            })
+            .to_string();
+            let request = Request::builder()
+                .method("POST")
+                .uri("/acp")
+                .header(header::CONTENT_TYPE, JSON_MIME_TYPE)
+                .header(HEADER_CONNECTION_ID, connection_id.as_str())
+                .header(HEADER_PROTOCOL_VERSION, raw)
+                .body(Body::from(body))
+                .unwrap();
+
+            let response = handle_post(State(registry.clone()), request).await;
+
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{raw:?}");
+            let body = axum::body::to_bytes(response.into_body(), 1024)
+                .await
+                .unwrap();
+            assert_eq!(
+                body.as_ref(),
+                b"invalid Acp-Protocol-Version header",
+                "{raw:?}"
+            );
+        }
+
+        registry.remove(&connection_id).await;
+        connection.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn well_formed_protocol_version_header_on_unknown_connection_is_allowed() {
+        let (forwarded_tx, _forwarded_rx) = mpsc::unbounded_channel();
+        let registry = Arc::new(ConnectionRegistry::new(Arc::new(CapturingAgentFactory {
+            forwarded: forwarded_tx,
+        })));
+        let request = Request::builder()
+            .method("GET")
+            .uri("/acp")
+            .header(header::ACCEPT, EVENT_STREAM_MIME_TYPE)
+            .header(HEADER_CONNECTION_ID, "unknown-connection")
+            .header(HEADER_PROTOCOL_VERSION, "1")
+            .body(Body::empty())
+            .unwrap();
+
+        let response = handle_get(registry, request).await;
+
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn delete_rejects_mismatched_protocol_version_header_without_removing_connection() {
+        let (registry, connection_id, connection) = initialize_connection(1).await;
+
+        let request = Request::builder()
+            .method("DELETE")
+            .uri("/acp")
+            .header(HEADER_CONNECTION_ID, connection_id.as_str())
+            .header(HEADER_PROTOCOL_VERSION, "2")
+            .body(Body::empty())
+            .unwrap();
+
+        let response = handle_delete(State(registry.clone()), request).await;
+
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap();
+        assert_eq!(
+            body.as_ref(),
+            b"Acp-Protocol-Version header does not match initialized protocol version"
+        );
+        assert!(registry.get(&connection_id).await.is_some());
+
+        registry.remove(&connection_id).await;
         connection.shutdown().await;
     }
 }

@@ -64,6 +64,17 @@ Open a session stream before sending methods such as `session/prompt`,
 `session/new` or `session/fork` response returns a new `sessionId`, open an SSE
 stream for that returned session before expecting updates or responses for it.
 
+## Protocol Version Header
+
+After `initialize`, clients should send `Acp-Protocol-Version` on `POST`,
+`GET`, and `DELETE` requests for that connection, set to the `protocolVersion`
+the connection negotiated. The server rejects a value that does not parse as a
+`ProtocolVersion` integer with `400 invalid Acp-Protocol-Version header`, and
+rejects a well-formed value that disagrees with the version negotiated at
+`initialize` with `400 Acp-Protocol-Version header does not match initialized
+protocol version`. Omitting the header is allowed, since this is a
+SHOULD-level check rather than a hard requirement.
+
 ## Features
 
 The crate does not enable either transport side by default. Opt into only the side(s) you need.
