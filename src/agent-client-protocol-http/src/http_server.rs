@@ -16,9 +16,9 @@ use crate::{
     connection::{Connection, ConnectionRegistry, ResponseRoute},
     protocol::{
         EVENT_STREAM_MIME_TYPE, HEADER_CONNECTION_ID, HEADER_PROTOCOL_VERSION, HEADER_SESSION_ID,
-        JSON_MIME_TYPE, apply_session_header_to_message, is_initialize_request,
-        is_response_only_shape, method_for_message, method_requires_session_header,
-        session_id_from_message,
+        HEADER_X_ACCEL_BUFFERING, JSON_MIME_TYPE, apply_session_header_to_message,
+        is_initialize_request, is_response_only_shape, method_for_message,
+        method_requires_session_header, session_id_from_message,
     },
 };
 
@@ -451,6 +451,9 @@ pub(crate) async fn handle_get(
             .into_response(),
         &connection_id,
     );
+    response
+        .headers_mut()
+        .insert(HEADER_X_ACCEL_BUFFERING, HeaderValue::from_static("no"));
     if let Some(session_id) = session_id
         && let Ok(value) = HeaderValue::from_str(&session_id)
     {
@@ -1628,6 +1631,58 @@ mod tests {
             String::from_utf8(body.to_vec()).unwrap(),
             "data: queued-before-subscribe\n\n"
         );
+    }
+
+    #[tokio::test]
+    async fn sse_response_disables_proxy_buffering_but_json_post_does_not() {
+        let (forwarded_tx, _forwarded_rx) = mpsc::unbounded_channel();
+        let registry = Arc::new(ConnectionRegistry::new(Arc::new(CapturingAgentFactory {
+            forwarded: forwarded_tx,
+        })));
+        let (connection_id, connection) = registry.create_connection().await;
+
+        let sse_request = Request::builder()
+            .method("GET")
+            .uri("/acp")
+            .header(header::ACCEPT, EVENT_STREAM_MIME_TYPE)
+            .header(HEADER_CONNECTION_ID, connection_id.as_str())
+            .body(Body::empty())
+            .unwrap();
+        let sse_response = handle_get(registry.clone(), sse_request).await;
+        assert_eq!(sse_response.status(), StatusCode::OK);
+        assert_eq!(
+            sse_response
+                .headers()
+                .get(HEADER_X_ACCEL_BUFFERING)
+                .unwrap(),
+            "no"
+        );
+
+        let post_body = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "session/prompt",
+            "params": { "prompt": [] }
+        })
+        .to_string();
+        let post_request = Request::builder()
+            .method("POST")
+            .uri("/acp")
+            .header(header::CONTENT_TYPE, JSON_MIME_TYPE)
+            .header(HEADER_CONNECTION_ID, connection_id.as_str())
+            .header(HEADER_SESSION_ID, "session-1")
+            .body(Body::from(post_body))
+            .unwrap();
+        let post_response = handle_post(State(registry), post_request).await;
+        assert_eq!(post_response.status(), StatusCode::ACCEPTED);
+        assert!(
+            post_response
+                .headers()
+                .get(HEADER_X_ACCEL_BUFFERING)
+                .is_none()
+        );
+
+        connection.shutdown().await;
     }
 
     #[tokio::test]

@@ -64,6 +64,9 @@ Open a session stream before sending methods such as `session/prompt`,
 `session/new` or `session/fork` response returns a new `sessionId`, open an SSE
 stream for that returned session before expecting updates or responses for it.
 
+The server sets `X-Accel-Buffering: no` on every SSE response so intermediary
+proxies (such as nginx) deliver events immediately instead of buffering them.
+
 ## Protocol Version Header
 
 After `initialize`, clients should send `Acp-Protocol-Version` on `POST`,
