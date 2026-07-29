@@ -117,8 +117,22 @@ let listener = tokio::net::TcpListener::bind("127.0.0.1:8080").await?;
 axum::serve(listener, app).await?;
 ```
 
-Cross-origin browser access is disabled by default. Enable it by allowlisting
-the browser origins that should be able to access the ACP endpoint:
+Every request carrying an `Origin` header is validated server-side, on every
+endpoint (`POST`, `GET`, `DELETE`, and `/health`), not only the WebSocket
+upgrade. A request without an `Origin` header is always allowed, since
+non-browser clients do not send one. Same-host requests (the `Origin` host
+matches the request's `Host` header) and loopback-to-loopback requests
+(`localhost`, `127.0.0.1`, or `::1` talking to another loopback host) are
+always allowed too, even with the default `CorsOptions::Disabled`, since
+neither is cross-origin in the security sense; this is what lets a same-origin
+browser app or local loopback development work without extra configuration.
+Anything else needs `allow_origins` or `allow_any_origin`, and is otherwise
+rejected with `403 Origin is not allowed`. This protects a locally running
+agent against DNS rebinding and hostile web pages driving it through a
+browser, and it does not rely on the browser choosing to honor CORS.
+
+Enable cross-origin access by allowlisting the browser origins that should be
+able to access the ACP endpoint:
 
 ```rust
 use agent_client_protocol_http::{AcpHttpServer, CorsOptions, ServerOptions};

@@ -5,11 +5,16 @@ use axum::{
     Router,
     extract::WebSocketUpgrade,
     extract::ws::rejection::WebSocketUpgradeRejection,
-    http::{HeaderName, HeaderValue, Method, StatusCode, header, header::InvalidHeaderValue},
+    http::{
+        HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, header,
+        header::InvalidHeaderValue, uri::Authority,
+    },
+    middleware,
     response::{IntoResponse, Response},
     routing::{delete, get, post},
 };
 use tower_http::cors::{AllowOrigin, CorsLayer};
+use tracing::warn;
 
 use crate::connection::ConnectionRegistry;
 
@@ -69,22 +74,71 @@ impl CorsOptions {
         }
     }
 
-    fn allows_origin(&self, origin: Option<&HeaderValue>) -> bool {
-        let Some(origin) = origin else {
+    /// Decides whether a request carrying `headers` is allowed to reach the
+    /// server. This is enforced independently of the `Origin` header the
+    /// tower-http `CorsLayer` reflects back, since a browser only honors CORS
+    /// voluntarily; a hostile page can still fire the request and read
+    /// nothing back. A missing `Origin` header always passes, since
+    /// non-browser clients do not send one. Same-host and loopback-to-loopback
+    /// requests are always allowed too, even under `Disabled`, because they
+    /// are not cross-origin in the security sense: this router has no other
+    /// way to learn its own bind address, so the request's own `Host` header
+    /// stands in for it.
+    fn allows_origin(&self, headers: &HeaderMap) -> bool {
+        let Some(origin) = headers.get(header::ORIGIN) else {
             return true;
         };
+        let Some(origin_host) = origin_host(origin) else {
+            return false;
+        };
+
         match self {
-            Self::Disabled => false,
-            Self::AllowOrigins(origins) => origins.iter().any(|allowed| allowed == origin),
-            Self::AllowAnyOrigin => true,
+            Self::AllowAnyOrigin => return true,
+            Self::AllowOrigins(origins) => {
+                if origins.iter().any(|allowed| allowed == origin) {
+                    return true;
+                }
+            }
+            Self::Disabled => {}
         }
+
+        let Some(request_host) = request_host(headers) else {
+            return false;
+        };
+        origin_host.eq_ignore_ascii_case(&request_host)
+            || (is_loopback_host(&origin_host) && is_loopback_host(&request_host))
     }
 }
 
-#[derive(Clone)]
-struct ServerState {
-    registry: Arc<ConnectionRegistry>,
-    cors: CorsOptions,
+/// Extracts the host component from an `Origin` header value, keeping IPv6
+/// brackets intact. Returns `None` when the value is not valid UTF-8, does
+/// not parse as a [`Uri`], or has no host component.
+fn origin_host(origin: &HeaderValue) -> Option<String> {
+    origin
+        .to_str()
+        .ok()?
+        .parse::<Uri>()
+        .ok()?
+        .host()
+        .map(str::to_owned)
+}
+
+/// Extracts the host component from the request's `Host` header, keeping
+/// IPv6 brackets intact. Returns `None` when the header is missing, not
+/// valid UTF-8, or does not parse as an [`Authority`].
+fn request_host(headers: &HeaderMap) -> Option<String> {
+    let host = headers.get(header::HOST)?.to_str().ok()?;
+    Some(host.parse::<Authority>().ok()?.host().to_owned())
+}
+
+/// Matches `localhost`, `127.0.0.1`, or `::1`, ignoring case and a
+/// surrounding pair of IPv6 brackets.
+fn is_loopback_host(host: &str) -> bool {
+    let host = host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(host);
+    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1"
 }
 
 pub struct AcpHttpServer {
@@ -122,17 +176,13 @@ impl AcpHttpServer {
         let registry = self.registry.clone();
         let path = self.options.path.clone();
         let cors = self.options.cors.clone();
-        let state = ServerState {
-            registry: registry.clone(),
-            cors: cors.clone(),
-        };
 
         let mut router = Router::new()
             .route(
                 &path,
                 post(crate::http_server::handle_post).with_state(registry.clone()),
             )
-            .route(&path, get(handle_get).with_state(state))
+            .route(&path, get(handle_get).with_state(registry.clone()))
             .route(
                 &path,
                 delete(crate::http_server::handle_delete).with_state(registry),
@@ -142,12 +192,36 @@ impl AcpHttpServer {
             router = router.route("/health", get(health));
         }
 
+        // Applied before the CorsLayer below so the CorsLayer stays the
+        // outermost layer and still handles preflight requests.
+        router = router.layer(middleware::from_fn_with_state(cors.clone(), enforce_origin));
+
         if let Some(allow_origin) = cors.allow_origin_layer() {
             router = router.layer(default_cors(allow_origin));
         }
 
         router
     }
+}
+
+/// Rejects any request whose `Origin` header `cors` does not allow, on every
+/// route (`/acp` and `/health`), not only the WebSocket upgrade.
+async fn enforce_origin(
+    axum::extract::State(cors): axum::extract::State<CorsOptions>,
+    request: axum::extract::Request,
+    next: middleware::Next,
+) -> Response {
+    if cors.allows_origin(request.headers()) {
+        return next.run(request).await;
+    }
+
+    let origin = request
+        .headers()
+        .get(header::ORIGIN)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    warn!(?origin, path = %request.uri().path(), "rejected request: Origin is not allowed");
+    (StatusCode::FORBIDDEN, "Origin is not allowed").into_response()
 }
 
 async fn health() -> &'static str {
@@ -177,28 +251,35 @@ fn default_cors(allow_origin: AllowOrigin) -> CorsLayer {
 
 async fn handle_get(
     ws_upgrade: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
-    axum::extract::State(state): axum::extract::State<ServerState>,
+    axum::extract::State(registry): axum::extract::State<Arc<ConnectionRegistry>>,
     request: axum::http::Request<axum::body::Body>,
 ) -> Response {
     match ws_upgrade {
-        Ok(ws) => {
-            if !state
-                .cors
-                .allows_origin(request.headers().get(header::ORIGIN))
-            {
-                return (StatusCode::FORBIDDEN, "WebSocket origin not allowed").into_response();
-            }
-            crate::websocket_server::handle_ws_upgrade(state.registry, ws)
-        }
-        Err(_) => crate::http_server::handle_get(state.registry, request).await,
+        Ok(ws) => crate::websocket_server::handle_ws_upgrade(registry, ws),
+        Err(_) => crate::http_server::handle_get(registry, request).await,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use agent_client_protocol::Channel;
     use axum::body::Body;
+    use futures::future::BoxFuture;
     use tower::{Layer as _, ServiceExt as _, service_fn};
+
+    use crate::connection::AgentFactory;
+
+    fn headers(origin: Option<&str>, host: Option<&str>) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        if let Some(origin) = origin {
+            headers.insert(header::ORIGIN, HeaderValue::from_str(origin).unwrap());
+        }
+        if let Some(host) = host {
+            headers.insert(header::HOST, HeaderValue::from_str(host).unwrap());
+        }
+        headers
+    }
 
     #[test]
     fn cors_is_disabled_by_default() {
@@ -206,29 +287,149 @@ mod tests {
     }
 
     #[test]
-    fn disabled_cors_rejects_browser_origin_for_websockets() {
-        let origin = HeaderValue::from_static("http://localhost:5173");
-
-        assert!(CorsOptions::disabled().allows_origin(None));
-        assert!(!CorsOptions::disabled().allows_origin(Some(&origin)));
+    fn disabled_cors_rejects_cross_origin_requests() {
+        assert!(CorsOptions::disabled().allows_origin(&headers(None, Some("example.com"))));
+        assert!(
+            !CorsOptions::disabled()
+                .allows_origin(&headers(Some("https://evil.example"), Some("example.com"),))
+        );
     }
 
     #[test]
     fn cors_allowlist_matches_configured_origins() {
-        let allowed = HeaderValue::from_static("http://localhost:5173");
-        let denied = HeaderValue::from_static("http://localhost:3000");
         let cors = CorsOptions::allow_origins(["http://localhost:5173"]).unwrap();
 
-        assert!(cors.allows_origin(None));
-        assert!(cors.allows_origin(Some(&allowed)));
-        assert!(!cors.allows_origin(Some(&denied)));
+        assert!(cors.allows_origin(&headers(None, Some("example.com"))));
+        assert!(cors.allows_origin(&headers(Some("http://localhost:5173"), Some("example.com"),)));
+        assert!(!cors.allows_origin(&headers(Some("http://localhost:3000"), Some("example.com"),)));
     }
 
     #[test]
-    fn explicit_allow_any_origin_accepts_browser_origins() {
-        let origin = HeaderValue::from_static("https://example.com");
+    fn explicit_allow_any_origin_accepts_a_foreign_origin() {
+        assert!(CorsOptions::allow_any_origin().allows_origin(&headers(
+            Some("https://example.com"),
+            Some("internal.example"),
+        )));
+    }
 
-        assert!(CorsOptions::allow_any_origin().allows_origin(Some(&origin)));
+    #[test]
+    fn malformed_origin_is_rejected() {
+        assert!(
+            !CorsOptions::disabled()
+                .allows_origin(&headers(Some("not a uri"), Some("example.com"),))
+        );
+    }
+
+    #[test]
+    fn origin_matching_request_host_is_allowed_ignoring_case_and_port() {
+        assert!(CorsOptions::disabled().allows_origin(&headers(
+            Some("HTTP://Example.com:1234"),
+            Some("example.com:5678"),
+        )));
+    }
+
+    #[test]
+    fn loopback_origin_with_loopback_host_is_allowed() {
+        for (origin, host) in [
+            ("http://localhost:5173", "127.0.0.1:8080"),
+            ("http://127.0.0.1:5173", "[::1]:8080"),
+            ("http://[::1]:5173", "localhost:8080"),
+        ] {
+            assert!(
+                CorsOptions::disabled().allows_origin(&headers(Some(origin), Some(host))),
+                "expected origin {origin} with Host {host} to be allowed"
+            );
+        }
+    }
+
+    #[test]
+    fn loopback_origin_with_public_host_is_rejected_under_disabled() {
+        assert!(
+            !CorsOptions::disabled()
+                .allows_origin(&headers(Some("http://localhost:5173"), Some("example.com"),))
+        );
+    }
+
+    #[test]
+    fn bracketed_ipv6_origin_matches_bracketed_ipv6_host() {
+        assert!(CorsOptions::disabled().allows_origin(&headers(
+            Some("http://[2001:db8::1]:5173"),
+            Some("[2001:db8::1]:8080"),
+        )));
+    }
+
+    struct UnusedAgentFactory;
+
+    impl AgentFactory for UnusedAgentFactory {
+        fn spawn_agent(
+            &self,
+        ) -> (
+            Channel,
+            BoxFuture<'static, agent_client_protocol::Result<()>>,
+        ) {
+            panic!("origin-check tests must short-circuit before an agent is spawned");
+        }
+    }
+
+    fn router_with_cors(cors: CorsOptions) -> Router {
+        AcpHttpServer {
+            registry: Arc::new(ConnectionRegistry::new(Arc::new(UnusedAgentFactory))),
+            options: ServerOptions {
+                cors,
+                ..ServerOptions::default()
+            },
+        }
+        .into_router()
+    }
+
+    #[tokio::test]
+    async fn origin_check_allows_every_verb_without_an_origin_header() {
+        let router = router_with_cors(CorsOptions::disabled());
+
+        for method in ["POST", "GET", "DELETE"] {
+            let response = router
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method(method)
+                        .uri("/acp")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_ne!(
+                response.status(),
+                StatusCode::FORBIDDEN,
+                "{method} without an Origin header should not be rejected"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn origin_check_rejects_a_cross_site_origin_on_every_verb() {
+        let router = router_with_cors(CorsOptions::disabled());
+
+        for method in ["POST", "GET", "DELETE"] {
+            let response = router
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method(method)
+                        .uri("/acp")
+                        .header(header::ORIGIN, "https://evil.example")
+                        .header(header::HOST, "example.com")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{method}");
+            let body = axum::body::to_bytes(response.into_body(), 1024)
+                .await
+                .unwrap();
+            assert_eq!(body, "Origin is not allowed");
+        }
     }
 
     #[tokio::test]
